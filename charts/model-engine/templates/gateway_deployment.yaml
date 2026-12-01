@@ -116,6 +116,10 @@ spec:
             - python
             - -m
             - model_engine_server.entrypoints.start_fastapi_server
+            {{- with .Values.gateway.keepAliveSeconds }}
+            - --keep-alive
+            - {{ int . | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- include "modelEngine.gatewayEnv" . | indent 10 }}

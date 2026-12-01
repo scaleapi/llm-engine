@@ -41,6 +41,12 @@ gateway:
   # sidecarCPURequest sets the istio-proxy CPU request (no limit). Without it the
   # sidecar is starved on nodes at full CPU request capacity and pods never go Ready.
   sidecarCPURequest: 250m
+  # keepAliveSeconds is how long Gunicorn keeps an idle connection open (`--keep-alive`;
+  # unset leaves the entrypoint's 2s). Behind an Istio sidecar, set it above the
+  # sidecar's idle timeout for its pooled connections to the app (Envoy's default is
+  # 1h). Otherwise Gunicorn can close a connection just as the sidecar reuses it, and
+  # that request fails with `503 UC`. Needs an image whose entrypoint has `--keep-alive`.
+  keepAliveSeconds: null
   # retries is the Envoy retry policy on the gateway VirtualService. perTryTimeout
   # stays unset by default: the route carries streaming and long-lived requests,
   # which a per-try timeout would abort mid-flight.
