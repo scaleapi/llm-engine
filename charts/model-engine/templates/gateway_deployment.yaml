@@ -9,6 +9,15 @@
 {{- if lt $terminationGracePeriodSeconds (add $preStopSleepSeconds $gunicornGracefulTimeoutSeconds | int) }}
 {{- fail (printf "gateway.shutdown.terminationGracePeriodSeconds must be at least preStopSleepSeconds + %d (Gunicorn's graceful timeout), or in-flight requests are killed" $gunicornGracefulTimeoutSeconds) }}
 {{- end }}
+{{- /* Unset (null) leaves the entrypoint's default. Anything else must be a whole number
+     of seconds, at least 1: `with` would treat 0 as unset and silently restore 2s. */}}
+{{- $keepAliveSeconds := dig "keepAliveSeconds" nil (.Values.gateway | default dict) }}
+{{- $hasKeepAlive := not (kindIs "invalid" $keepAliveSeconds) }}
+{{- if $hasKeepAlive }}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $keepAliveSeconds))) (lt (int $keepAliveSeconds) 1) }}
+{{- fail (printf "gateway.keepAliveSeconds must be a whole number of seconds, at least 1, or unset; got %v" $keepAliveSeconds) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -116,6 +125,10 @@ spec:
             - python
             - -m
             - model_engine_server.entrypoints.start_fastapi_server
+            {{- if $hasKeepAlive }}
+            - --keep-alive
+            - {{ int $keepAliveSeconds | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- include "modelEngine.gatewayEnv" . | indent 10 }}
