@@ -1,6 +1,8 @@
 # Script to send the registry-creds addon configuration to minikube
 # Source: https://github.com/kubernetes/minikube/issues/8283
 # See expect syntax here: https://manpages.ubuntu.com/manpages/trusty/man1/expect.1.html
+# Do not copy the session to the job log: it echoes what is sent.
+log_user 0
 spawn minikube addons configure registry-creds
 expect "Do you want to enable AWS Elastic Container Registry?" { send "y\r" }
 expect "Enter AWS Access Key ID:" { send "$AWS_ACCESS_KEY_ID\r" }
