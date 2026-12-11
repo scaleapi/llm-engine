@@ -24,12 +24,18 @@ if [[ -z "${VERSION}" ]]; then
 fi
 echo "model-engine chart version: ${VERSION}"
 
-if aws ecr-public describe-images \
+# Only a missing tag means "not published yet". Any other error (denied,
+# throttled, network) fails the job instead of falling through to a push.
+if describe_err="$(aws ecr-public describe-images \
       --region "${ECR_PUBLIC_REGION}" \
       --repository-name "${ECR_REPOSITORY_NAME}" \
-      --image-ids imageTag="${VERSION}" >/dev/null 2>&1; then
+      --image-ids imageTag="${VERSION}" 2>&1 >/dev/null)"; then
   echo "Chart ${VERSION} is already published to ${PUBLIC_ECR_REGISTRY}/${ECR_REPOSITORY_NAME} — nothing to do."
   exit 0
+elif [[ "${describe_err}" != *ImageNotFoundException* ]]; then
+  echo "ERROR: could not check whether chart ${VERSION} is published:" >&2
+  echo "${describe_err}" >&2
+  exit 1
 fi
 
 echo "Publishing model-engine chart ${VERSION}..."
