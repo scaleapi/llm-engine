@@ -8,7 +8,8 @@
 #
 # Requires: helm, aws-cli, and AWS credentials for a principal in account
 # 692474966980 with ecr-public publish permission on
-# model-engine-helm-charts/model-engine (the CircleCI `circleci` OIDC role).
+# model-engine-helm-charts/model-engine (the CircleCI
+# `circleci-llm-engine-chart-publish` role, assumable from main only).
 set -euo pipefail
 
 CHART_DIR="charts/model-engine"

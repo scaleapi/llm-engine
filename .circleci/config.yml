@@ -33,9 +33,26 @@ jobs:
     resource_class: small
     steps:
       - checkout
-      - aws-cli/setup:
-          role-arn: ${CIRCLECI_ROLE_ARN}
-          aws-region: AWS_REGION
+      # The publish role trusts llm-engine main only. The branch is only in the
+      # v2 OIDC token, and aws-cli/setup sends v1, so assume the role directly.
+      - run:
+          name: Assume the chart publish role (OIDC v2 token)
+          command: |
+            set -euo pipefail
+            : "${CIRCLE_OIDC_TOKEN_V2:?CircleCI issued no OIDC v2 token to this job}"
+            CREDS=$(aws sts assume-role-with-web-identity \
+              --region us-east-1 \
+              --role-arn arn:aws:iam::692474966980:role/circleci-llm-engine-chart-publish \
+              --role-session-name "publish-helm-chart-${CIRCLE_BUILD_NUM}" \
+              --web-identity-token "${CIRCLE_OIDC_TOKEN_V2}" \
+              --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+              --output text)
+            read -r AKI SAK STK \<<< "${CREDS}"
+            {
+              echo "export AWS_ACCESS_KEY_ID=${AKI}"
+              echo "export AWS_SECRET_ACCESS_KEY=${SAK}"
+              echo "export AWS_SESSION_TOKEN=${STK}"
+            } >> "${BASH_ENV}"
       - run:
           name: Install helm
           command: |
