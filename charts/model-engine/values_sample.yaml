@@ -39,6 +39,13 @@ image:
   # pullPolicy is the docker image pull policy
   pullPolicy: Always
 
+# imagePullSecrets [optional] lists registry secrets for pulling the images above from a private
+# registry. They go on the control-plane pods, the model-engine ServiceAccounts, and the endpoint,
+# batch-job and image-cache pods. A pod that lists pull secrets no longer gets its ServiceAccount's,
+# so include every secret those pods need. Each secret must exist in every namespace that uses it.
+# imagePullSecrets:
+#   - name: my-registry-cred
+
 secrets:
   # kubernetesDatabaseSecretName or cloudDatabaseSecretName [required]
   # is the name of the secret that contains the database credentials
@@ -89,6 +96,13 @@ destinationrule:
   enabled: true
   annotations: { }
 
+# cacher configures the kubernetes state caching deployment
+cacher:
+  # ttlSeconds is the redis TTL for cached endpoint infra state. It must comfortably exceed
+  # the cacher's worst-case refresh loop duration; entries expiring between refreshes push
+  # every reader to direct k8s reads.
+  ttlSeconds: 600
+
 # replicaCount specifies the amount of replica pods for each deployment
 replicaCount:
   # gateway is the main LLM Engine server deployment
@@ -127,6 +141,14 @@ autoscaling:
     minReplicas: 2
     maxReplicas: 10
     targetConcurrency: 50
+    # Second HPA metric: scale on Envoy local_ratelimit shedding, which never
+    # registers on request concurrency. Requires a prometheus-adapter rule
+    # exposing the metric named below; enabling it without that rule makes the
+    # metric unreadable and blocks HPA scale-down.
+    shedScaling:
+      enabled: false
+      metricName: envoy-ratelimited-per-second
+      targetPerPod: 2
   vertical:
     enabled: false
   prewarming:
@@ -227,8 +249,8 @@ config:
       # s3_bucket [required] is the S3 bucket you wish to connect 
       s3_bucket: "llm-engine"
       # DB engine configs (This is SQLAlchemy heavy)
-      db_engine_pool_size: 10
-      db_engine_max_overflow: 10
+      db_engine_pool_size: 2
+      db_engine_max_overflow: 2
       db_engine_echo: false
       db_engine_echo_pool: false
       db_engine_disconnect_strategy: "pessimistic"

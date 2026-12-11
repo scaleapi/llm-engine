@@ -1,3 +1,23 @@
+{{- /* Defaults repeated from values.yaml: `helm upgrade --reuse-values` from a chart
+     older than 0.2.19 keeps that chart's defaults, which have no gateway.shutdown.
+     dig keeps an explicit 0, which `default` would replace. */}}
+{{- $shutdown := .Values.gateway.shutdown | default dict }}
+{{- $preStopSleepSeconds := int (dig "preStopSleepSeconds" 15 $shutdown) }}
+{{- $terminationGracePeriodSeconds := int (dig "terminationGracePeriodSeconds" 90 $shutdown) }}
+{{- /* Gunicorn's --graceful-timeout (start_fastapi_server.py) */}}
+{{- $gunicornGracefulTimeoutSeconds := 60 }}
+{{- if lt $terminationGracePeriodSeconds (add $preStopSleepSeconds $gunicornGracefulTimeoutSeconds | int) }}
+{{- fail (printf "gateway.shutdown.terminationGracePeriodSeconds must be at least preStopSleepSeconds + %d (Gunicorn's graceful timeout), or in-flight requests are killed" $gunicornGracefulTimeoutSeconds) }}
+{{- end }}
+{{- /* Unset (null) leaves the entrypoint's default. Anything else must be a whole number
+     of seconds, at least 1: `with` would treat 0 as unset and silently restore 2s. */}}
+{{- $keepAliveSeconds := dig "keepAliveSeconds" nil (.Values.gateway | default dict) }}
+{{- $hasKeepAlive := not (kindIs "invalid" $keepAliveSeconds) }}
+{{- if $hasKeepAlive }}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $keepAliveSeconds))) (lt (int $keepAliveSeconds) 1) }}
+{{- fail (printf "gateway.keepAliveSeconds must be a whole number of seconds, at least 1, or unset; got %v" $keepAliveSeconds) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +48,28 @@ spec:
           }]
         sidecar.istio.io/proxyMemoryLimit: "5Gi"
         sidecar.istio.io/proxyMemory: "1Gi"
+        {{- /* Without a CPU request the sidecar is starved on nodes packed to their CPU
+             request capacity, its postStart hook hangs, and new gateway pods never
+             become Ready. No CPU limit: throttling the proxy adds tail latency. */}}
+        sidecar.istio.io/proxyCPU: {{ .Values.gateway.sidecarCPURequest | quote }}
+        {{- if .Values.rateLimits.enabled }}
+        {{- /* Exposes the local_ratelimit shed counter to Prometheus (Istio prunes
+             envoy stats by default); the shed-based HPA metric reads it. */}}
+        sidecar.istio.io/statsInclusionPrefixes: "model_engine_ratelimit"
+        {{- end }}
+        {{- /* The sidecar gets SIGTERM when the pod is deleted, not after the app's
+             preStop hold, and by default exits 5s later, while the hold and Gunicorn's
+             drain run for longer. EXIT_ON_ZERO_ACTIVE_CONNECTIONS makes it wait
+             MINIMUM_DRAIN_DURATION, then exit as soon as no connection is open (the
+             app's own outbound connections count), so terminationGracePeriodSeconds
+             is its only ceiling; terminationDrainDuration is not read in this mode.
+             MINIMUM_DRAIN_DURATION outlasts the hold, so a moment with no open
+             connection while callers reconnect cannot end it early. Without Istio
+             the annotation is inert. */}}
+        proxy.istio.io/config: |
+          proxyMetadata:
+            EXIT_ON_ZERO_ACTIVE_CONNECTIONS: "true"
+            MINIMUM_DRAIN_DURATION: "{{ add $preStopSleepSeconds 5 }}s"
       labels:
         {{- include "modelEngine.selectorLabels.gateway" . | nindent 8 }}
         {{- include "modelEngine.labels" . | nindent 8 }}
@@ -41,7 +83,7 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 60
+      terminationGracePeriodSeconds: {{ $terminationGracePeriodSeconds }}
       priorityClassName: model-engine-high-priority
       containers:
         - name: {{ include "modelEngine.fullname" . }}
@@ -60,8 +102,20 @@ spec:
               path: /readyz
               port: 5000
             periodSeconds: 2
+            timeoutSeconds: {{ .Values.gateway.readinessProbeTimeoutSeconds }}
             failureThreshold: 30
-          command: 
+          {{- if gt $preStopSleepSeconds 0 }}
+          {{- /* Keep serving while the endpoint removal reaches the ingress gateway and
+               the callers' sidecars; Gunicorn gets SIGTERM only after the hold. python,
+               not sleep or sh: the runtime image is Chainguard python, which has neither,
+               and a failing preStop exec only logs FailedPreStopHook before SIGTERM. Not
+               the native sleep action, which needs Kubernetes 1.30. */}}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["python", "-c", "import time; time.sleep({{ $preStopSleepSeconds }})"]
+          {{- end }}
+          command:
             - dumb-init
             - --
             {{- if .Values.datadog.enabled }}
@@ -71,6 +125,10 @@ spec:
             - python
             - -m
             - model_engine_server.entrypoints.start_fastapi_server
+            {{- if $hasKeepAlive }}
+            - --keep-alive
+            - {{ int $keepAliveSeconds | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- include "modelEngine.gatewayEnv" . | indent 10 }}

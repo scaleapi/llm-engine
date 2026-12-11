@@ -1,4 +1,5 @@
 import datetime
+import json
 import os
 import re
 from string import Template
@@ -282,6 +283,11 @@ def load_k8s_yaml(key: str, substitution_kwargs: ResourceArguments) -> Dict[str,
     # so any ${DD_ENV} in labels / env vars / log configs resolves to the gateway's
     # per-cluster env (set via the chart's datadog.env). setdefault lets a caller override.
     filtered_kwargs.setdefault("DD_ENV", DD_ENV)
+    # These render bare into the template (`command: ${COMMAND}`, `env: ${MAIN_ENV}`), where
+    # str()'s Python repr escapes quotes as \' and breaks YAML; JSON is a valid YAML subset.
+    for structured_key in ("COMMAND", "WORKER_COMMAND", "MAIN_ENV", "WORKER_ENV"):
+        if isinstance(filtered_kwargs.get(structured_key), list):
+            filtered_kwargs[structured_key] = json.dumps(filtered_kwargs[structured_key])
     yaml_str = Template(template_str).safe_substitute(**filtered_kwargs)
     try:
         yaml_obj = yaml.safe_load(yaml_str)
@@ -633,7 +639,12 @@ class K8SEndpointResourceDelegate:
         # Hack: for LIRA since the bundle_url isn't really a real env var
         # we use the `image` for now. This may change if we allow for unpickling
         # in LIRA.
-        bundle_url = self._get_env_value_from_envlist(envlist, "BUNDLE_URL") or image
+        # Artifact endpoints set BUNDLE_URL on the main container, not the forwarder.
+        bundle_url = (
+            self._get_env_value_from_envlist(main_container.env, "BUNDLE_URL")
+            or self._get_env_value_from_envlist(envlist, "BUNDLE_URL")
+            or image
+        )
         aws_role = self._get_env_value_from_envlist(envlist, "AWS_PROFILE")
         results_s3_bucket = self._get_env_value_from_envlist(envlist, "RESULTS_S3_BUCKET")
 
@@ -1351,7 +1362,7 @@ class K8SEndpointResourceDelegate:
     ):
         k8s_core_api = get_kubernetes_core_client()
         config_maps = await k8s_core_api.list_namespaced_config_map(
-            namespace=hmi_config.endpoint_namespace
+            namespace=hmi_config.endpoint_namespace, resource_version="0"
         )
         return config_maps.items
 
@@ -2335,6 +2346,7 @@ class K8SEndpointResourceDelegate:
                 k8s_resource_group_name, config_maps
             ),
             image=common_params["image"],
+            bundle_url=common_params["bundle_url"],
             num_queued_items=None,
         )
 
@@ -2392,6 +2404,7 @@ class K8SEndpointResourceDelegate:
                 k8s_resource_group_name, config_maps
             ),
             image=common_params["image"],
+            bundle_url=common_params["bundle_url"],
             num_queued_items=None,
         )
 
@@ -2403,12 +2416,17 @@ class K8SEndpointResourceDelegate:
         apps_client = get_kubernetes_apps_client()
         autoscaling_client = get_kubernetes_autoscaling_client()
         custom_objects_client = get_kubernetes_custom_objects_client()
+        # resource_version="0" serves these full-namespace LISTs from the apiserver watch
+        # cache instead of quorum-reading etcd; freshness within one poll interval is enough
+        # for a cache that is rebuilt every loop.
         deployments = (
-            await apps_client.list_namespaced_deployment(namespace=hmi_config.endpoint_namespace)
+            await apps_client.list_namespaced_deployment(
+                namespace=hmi_config.endpoint_namespace, resource_version="0"
+            )
         ).items
         hpas = (
             await autoscaling_client.list_namespaced_horizontal_pod_autoscaler(
-                namespace=hmi_config.endpoint_namespace
+                namespace=hmi_config.endpoint_namespace, resource_version="0"
             )
         ).items
         try:
@@ -2418,6 +2436,7 @@ class K8SEndpointResourceDelegate:
                     version="v1",
                     namespace=hmi_config.endpoint_namespace,
                     plural="verticalpodautoscalers",
+                    resource_version="0",
                 )
             )["items"]
         except ApiException as e:
@@ -2432,6 +2451,7 @@ class K8SEndpointResourceDelegate:
                     version="v1alpha1",
                     namespace=hmi_config.endpoint_namespace,
                     plural="scaledobjects",
+                    resource_version="0",
                 )
             )["items"]
         except ApiException as e:
@@ -2447,6 +2467,7 @@ class K8SEndpointResourceDelegate:
                     version="v1",
                     namespace=hmi_config.endpoint_namespace,
                     plural="leaderworkersets",
+                    resource_version="0",
                 )
             )["items"]
         except ApiException as e:

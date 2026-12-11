@@ -3,6 +3,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 import botocore
+from model_engine_server.common.config import redact_redis_url
 from model_engine_server.common.dtos.model_endpoints import BrokerType
 from model_engine_server.common.dtos.tasks import (
     CreateAsyncTaskV1Response,
@@ -26,6 +27,18 @@ except ImportError:
     ServiceBusError = None  # type: ignore[assignment,misc]
 
 logger = make_logger(logger_name())
+
+# Matched by name, not isinstance: the result backend rebuilds the exception from the stored
+# exc_type/exc_module, and synthesizes a stand-in class when that module is not importable here.
+TIMEOUT_EXCEPTION_NAMES = frozenset(
+    {
+        "TimeLimitExceeded",  # celery/billiard hard limit; the worker child was killed
+        "SoftTimeLimitExceeded",
+        "Timeout",  # requests, and the base of the two below
+        "ConnectTimeout",
+        "ReadTimeout",
+    }
+)
 _cloud_provider = infra_config().cloud_provider
 backend_protocol = (
     "abs" if _cloud_provider == "azure" else ("redis" if _cloud_provider == "gcp" else "s3")
@@ -198,8 +211,8 @@ class CeleryTaskQueueGateway(TaskQueueGateway):
                 "Celery broker details",
                 extra={
                     "broker_type": self.broker_type.value,
-                    "broker_url": broker_url,
-                    "backend_url": backend_url,
+                    "broker_url": redact_redis_url(str(broker_url)),
+                    "backend_url": redact_redis_url(str(backend_url)),
                     "queue_name": queue_name,
                     "celery_app_name": celery_dest.main,
                 },
@@ -212,7 +225,7 @@ class CeleryTaskQueueGateway(TaskQueueGateway):
                     logger.info(  # pragma: no cover
                         "Redis connection details",
                         extra={
-                            "redis_endpoint": redis_endpoint,
+                            "redis_endpoint": redact_redis_url(redis_endpoint),
                             "queue_name": queue_name,
                         },
                     )
@@ -399,9 +412,12 @@ class CeleryTaskQueueGateway(TaskQueueGateway):
             )
 
         elif response_state == "FAILURE":
+            # A deadline hit leaves the user container still running, so it is reported apart from
+            # a crash: the work may yet land and the caller can keep polling rather than discard it.
+            timed_out = type(res.result).__name__ in TIMEOUT_EXCEPTION_NAMES
             return GetAsyncTaskV1Response(
                 task_id=task_id,
-                status=TaskStatus.FAILURE,
+                status=TaskStatus.TIMEOUT if timed_out else TaskStatus.FAILURE,
                 result=str(res.result) if res.result is not None else None,
                 traceback=res.traceback,
                 status_code=None,  # probably

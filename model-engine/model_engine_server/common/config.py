@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
+from urllib.parse import quote
 
 import yaml
 from azure.identity import DefaultAzureCredential
@@ -47,6 +48,33 @@ def get_model_cache_directory_name(model_name: str):
     return name
 
 
+def _apply_redis_auth_token(url: str) -> str:
+    """Add REDIS_AUTH_TOKEN to a Redis URL that carries no credential of its own.
+
+    Keeps the password out of Helm values: the chart names the host and db
+    index, the app supplies the credential from its secret-backed env var. A
+    URL that already has userinfo is left alone so an explicit override wins.
+    """
+    auth_token = os.getenv("REDIS_AUTH_TOKEN")
+    if not auth_token:
+        return url
+    scheme, sep, remainder = url.partition("://")
+    if not sep or "@" in remainder.split("/")[0]:
+        return url
+    # redis-py unquotes the userinfo, so percent-encoding here is what lets a
+    # password containing @, / or # survive URL parsing.
+    return f"{scheme}://:{quote(auth_token, safe='')}@{remainder}"
+
+
+def redact_redis_url(url: str) -> str:
+    """The Redis URL without its userinfo or query string, both of which can carry credentials."""
+    scheme, sep, remainder = url.partition("://")
+    if not sep:
+        scheme, remainder = "", url
+    location = remainder.split("?", 1)[0].rpartition("@")[2]
+    return f"{scheme}{sep}{location}"
+
+
 @dataclass
 class HostedModelInferenceServiceConfig:
     gateway_namespace: str
@@ -81,6 +109,16 @@ class HostedModelInferenceServiceConfig:
         None  # For GCP Memorystore (e.g., redis://MEMORYSTORE_HOST:6379/0)
     )
     sglang_repository: Optional[str] = None
+    # Per-user request rate limits; route classes are the names passed to
+    # api.rate_limits.user_rate_limit on each route. E.g.
+    # user_rate_limits:
+    #   enforce: false          # false = log-only mode
+    #   routes:
+    #     get_async_task: 200   # requests/second per user; unset = unlimited
+    #     post_async_tasks: 25
+    user_rate_limits: Optional[dict] = None
+    # Istio sidecar image pre-pulled onto GPU nodes by the image cache.
+    istio_proxy_image: str = "gcr.io/istio-release/proxyv2:1.15.0"
 
     @classmethod
     def from_json(cls, json):
@@ -96,7 +134,7 @@ class HostedModelInferenceServiceConfig:
     def cache_redis_url(self) -> str:
         # On-prem Redis support (explicit URL, no cloud provider dependency)
         if self.cache_redis_onprem_url:
-            return self.cache_redis_onprem_url
+            return _apply_redis_auth_token(self.cache_redis_onprem_url)
 
         cloud_provider = infra_config().cloud_provider
 
@@ -104,10 +142,10 @@ class HostedModelInferenceServiceConfig:
         if cloud_provider == "onprem":
             if self.cache_redis_aws_url:
                 logger.info("On-prem deployment using cache_redis_aws_url")
-                return self.cache_redis_aws_url
+                return _apply_redis_auth_token(self.cache_redis_aws_url)
             redis_host = os.getenv("REDIS_HOST", "redis")
             redis_port = getattr(infra_config(), "redis_port", 6379)
-            return f"redis://{redis_host}:{redis_port}/0"
+            return _apply_redis_auth_token(f"redis://{redis_host}:{redis_port}/0")
 
         if cloud_provider == "gcp":
             assert self.cache_redis_gcp_url, "cache_redis_gcp_url required for GCP"
@@ -119,7 +157,7 @@ class HostedModelInferenceServiceConfig:
                 logger.warning(
                     "Both cache_redis_aws_url and cache_redis_aws_secret_name are set. Using cache_redis_aws_url"
                 )
-            return self.cache_redis_aws_url
+            return _apply_redis_auth_token(self.cache_redis_aws_url)
         elif self.cache_redis_aws_secret_name:
             assert cloud_provider == "aws", "cache_redis_aws_secret_name is only for AWS"
             creds = get_key_file(self.cache_redis_aws_secret_name)
@@ -140,11 +178,13 @@ class HostedModelInferenceServiceConfig:
 
     @property
     def cache_redis_host_port(self) -> str:
-        # redis://redis.url:6379/<db_index>
+        # redis://:password@redis.url:6379/<db_index>
         # -> redis.url:6379
-        if "rediss://" in self.cache_redis_url:
-            return self.cache_redis_url.split("rediss://")[1].split("@")[-1].split("/")[0]
-        return self.cache_redis_url.split("redis://")[1].split("/")[0]
+        # Credentials must be stripped for every scheme: this value is rendered
+        # into the KEDA scaler's `address` metadata, so a password left in here
+        # both breaks the address and leaks into the ScaledObject.
+        authority = self.cache_redis_url.split("://", 1)[-1]
+        return authority.split("@")[-1].split("/")[0]
 
     @property
     def cache_redis_db_index(self) -> int:

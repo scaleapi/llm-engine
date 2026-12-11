@@ -169,6 +169,8 @@ def _get_s3_endpoint_flag() -> str:
 
 OPENAI_CHAT_COMPLETION_PATH = "/v1/chat/completions"
 CHAT_TEMPLATE_MAX_LENGTH = 10_000
+# Docker tag grammar. framework_image_tag is substituted into the endpoint's k8s YAML.
+DOCKER_IMAGE_TAG_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 CHAT_SUPPORTED_INFERENCE_FRAMEWORKS = [
     LLMInferenceFramework.VLLM,
     LLMInferenceFramework.SGLANG,
@@ -193,6 +195,11 @@ VLLM_MANAGED_COMMAND_FIELDS = {
     "served_model_name",
     "tensor_parallel_size",
 }
+
+
+def _dump_chat_completion_request(request: ChatCompletionV2Request) -> Dict[str, Any]:
+    """Serialize a chat request using the OpenAI wire-format field names."""
+    return request.model_dump(exclude_none=True, by_alias=True)
 
 
 def is_vllm_inference_framework(
@@ -515,6 +522,29 @@ def _model_endpoint_entity_to_get_llm_model_endpoint_response(
     return response
 
 
+def _redact_llm_model_endpoint_response_for_non_owner(
+    response: GetLLMModelEndpointV1Response,
+) -> GetLLMModelEndpointV1Response:
+    """Hides the owner's configuration from callers who can see the endpoint only because it is
+    public_inference."""
+    spec = response.spec
+    if spec is not None:
+        spec = spec.model_copy(
+            update=dict(
+                metadata=None,
+                post_inference_hooks=None,
+                default_callback_url=None,
+                default_callback_auth=None,
+                labels=None,
+                aws_role=None,
+                results_s3_bucket=None,
+                # created_by is a required str in the response schema, so blank it instead.
+                created_by="",
+            )
+        )
+    return response.model_copy(update=dict(checkpoint_path=None, spec=spec))
+
+
 def validate_model_name(_model_name: str, _inference_framework: LLMInferenceFramework) -> None:
     # TODO: replace this logic to check if the model architecture is supported instead
     pass
@@ -636,6 +666,10 @@ class CreateLLMModelBundleV1UseCase:
     def check_docker_image_exists_for_image_tag(
         self, framework_image_tag: str, repository_name: str
     ):
+        if not DOCKER_IMAGE_TAG_PATTERN.fullmatch(framework_image_tag):
+            raise ObjectHasInvalidValueException(
+                f"Invalid image tag {framework_image_tag!r}: must be a valid Docker image tag."
+            )
         if not self.docker_repository.image_exists(
             image_tag=framework_image_tag,
             repository_name=repository_name,
@@ -664,6 +698,8 @@ class CreateLLMModelBundleV1UseCase:
         multinode = nodes_per_worker > 1
         if source != LLMSource.HUGGING_FACE:
             raise ObjectHasInvalidValueException(f"Source {source} is not supported.")
+        if framework == LLMInferenceFramework.SGLANG:
+            raise ObjectHasInvalidValueException("SGLang endpoints are deprecated.")
 
         self.check_docker_image_exists_for_image_tag(
             framework_image_tag, INFERENCE_FRAMEWORK_REPOSITORY[framework]
@@ -1136,39 +1172,6 @@ class CreateLLMModelBundleV1UseCase:
         )
         return subcommands
 
-    def load_model_files_sub_commands_trt_llm(
-        self,
-        checkpoint_path,
-    ):
-        """
-        This function generate subcommands to load model files for TensorRT-LLM.
-        Each model checkpoint is constituted of two folders: `model_weights` which stores the model engine files,
-        and `model_tokenizer` which stores the model tokenizer files.
-        See llm-engine/model-engine/model_engine_server/inference/tensorrt-llm/triton_model_repo/tensorrt_llm/config.pbtxt
-        and llm-engine/model-engine/model_engine_server/inference/tensorrt-llm/triton_model_repo/postprocessing/config.pbtxt
-        """
-        if checkpoint_path.startswith("s3://"):
-            s3_endpoint_flag = _get_s3_endpoint_flag()
-            subcommands = [
-                f"./s5cmd {s3_endpoint_flag} --numworkers 512 cp --concurrency 50 {os.path.join(checkpoint_path, '*')} ./"
-            ]
-        elif checkpoint_path.startswith("gs://"):
-            # Same check_hashes rationale as load_model_weights_sub_commands_gcs.
-            subcommands = [
-                "curl -sSL https://dl.google.com/dl/cloudsdk/channels/rapid/google-cloud-sdk.tar.gz"
-                " | tar -xz -C /opt"
-                " && /opt/google-cloud-sdk/bin/gcloud config set disable_usage_reporting true 2>/dev/null"
-                " && /opt/google-cloud-sdk/bin/gcloud config set storage/check_hashes if_fast_else_skip 2>/dev/null",
-                f"/opt/google-cloud-sdk/bin/gcloud storage cp -r {os.path.join(checkpoint_path, '*')} ./",
-            ]
-        else:
-            subcommands = [
-                "export AZCOPY_AUTO_LOGIN_TYPE=WORKLOAD",
-                "curl -L https://aka.ms/downloadazcopy-v10-linux | tar --strip-components=1 -C /usr/local/bin --no-same-owner --exclude=*.txt -xzvf - && chmod 755 /usr/local/bin/azcopy",
-                f"azcopy copy --recursive {os.path.join(checkpoint_path, '*')} ./",
-            ]
-        return subcommands
-
     async def create_deepspeed_bundle(
         self,
         user: User,
@@ -1291,7 +1294,7 @@ class CreateLLMModelBundleV1UseCase:
         if chat_template_override:
             sglang_args.chat_template = chat_template_override
 
-        sglang_cmd = f"python3 -m sglang.launch_server --model-path {huggingface_repo} --served-model-name {model_name} --port 5005 --host '::'"
+        sglang_cmd = f"python3 -m sglang.launch_server --model-path {shlex.quote(huggingface_repo)} --served-model-name {shlex.quote(model_name)} --port 5005 --host '::'"
         for field in SGLangEndpointAdditionalArgs.model_fields.keys():
             config_value = getattr(sglang_args, field, None)
             if config_value is not None:
@@ -1300,14 +1303,20 @@ class CreateLLMModelBundleV1UseCase:
                 if field == "chat_template":
                     chat_template_cmd = f'export CHAT_TEMPLATE=$(echo "{encode_template(config_value)}" | base64 --decode)'
                     subcommands.append(chat_template_cmd)
-                    config_value = '"$CHAT_TEMPLATE"'
+                    sglang_cmd += ' --chat-template "$CHAT_TEMPLATE"'
+                    continue
 
                 # if type of config_value is True, then only need to add the key
                 if isinstance(config_value, bool):
                     if config_value:
                         sglang_cmd += f" --{field.replace('_', '-')}"
+                elif isinstance(config_value, list):
+                    values = " ".join(shlex.quote(str(value)) for value in config_value)
+                    sglang_cmd += f" --{field.replace('_', '-')} {values}"
                 else:
-                    sglang_cmd += f" --{field.replace('_', '-')} {config_value}"
+                    sglang_cmd += (
+                        f" --{field.replace('_', '-')} {format_vllm_cli_value(config_value)}"
+                    )
 
         subcommands.append(sglang_cmd)
 
@@ -1733,59 +1742,9 @@ class CreateLLMModelBundleV1UseCase:
         num_shards: int,
         checkpoint_path: Optional[str],
     ):
-        command = []
-
-        subcommands = []
-
-        if not checkpoint_path:
-            raise ObjectHasInvalidValueException(
-                "Checkpoint must be provided for TensorRT-LLM models."
-            )
-
-        validate_checkpoint_path_uri(checkpoint_path)
-
-        subcommands += self.load_model_files_sub_commands_trt_llm(
-            checkpoint_path,
+        raise ObjectHasInvalidValueException(
+            "The TensorRT-LLM inference framework is deprecated and no longer supported."
         )
-
-        subcommands.append(
-            f"python3 launch_triton_server.py --world_size={num_shards} --model_repo=./model_repo/"
-        )
-
-        command = [
-            "/bin/bash",
-            "-c",
-            ";".join(subcommands),
-        ]
-
-        return (
-            await self.create_model_bundle_use_case.execute(
-                user,
-                CreateModelBundleV2Request(
-                    name=endpoint_unique_name,
-                    schema_location="TBA",
-                    flavor=StreamingEnhancedRunnableImageFlavor(
-                        flavor=ModelBundleFlavorType.STREAMING_ENHANCED_RUNNABLE_IMAGE,
-                        repository=hmi_config.tensorrt_llm_repository,
-                        tag=framework_image_tag,
-                        command=command,
-                        streaming_command=command,
-                        protocol="http",
-                        readiness_initial_delay_seconds=10,
-                        healthcheck_route="/v2/health/ready",
-                        # See https://github.com/triton-inference-server/server/blob/main/docs/protocol/extension_generate.md
-                        predict_route="/v2/models/ensemble/generate",
-                        streaming_predict_route="/v2/models/ensemble/generate_stream",
-                        env={},
-                    ),
-                    metadata={},
-                ),
-                do_auth_check=False,
-                # Skip auth check because llm create endpoint is called as the user itself,
-                # but the user isn't directly making the action. It should come from the fine tune
-                # job.
-            )
-        ).model_bundle_id
 
 
 class CreateLLMModelEndpointV1UseCase:
@@ -1970,6 +1929,7 @@ class ListLLMModelEndpointsV1UseCase:
 
     def __init__(self, llm_model_endpoint_service: LLMModelEndpointService):
         self.llm_model_endpoint_service = llm_model_endpoint_service
+        self.authz_module = LiveAuthorizationModule()
 
     async def execute(
         self, user: User, name: Optional[str], order_by: Optional[ModelEndpointOrderBy]
@@ -1988,12 +1948,13 @@ class ListLLMModelEndpointsV1UseCase:
         model_endpoints = await self.llm_model_endpoint_service.list_llm_model_endpoints(
             owner=user.team_id, name=name, order_by=order_by
         )
-        return ListLLMModelEndpointsV1Response(
-            model_endpoints=[
-                _model_endpoint_entity_to_get_llm_model_endpoint_response(m)
-                for m in model_endpoints
-            ]
-        )
+        responses = []
+        for m in model_endpoints:
+            response = _model_endpoint_entity_to_get_llm_model_endpoint_response(m)
+            if not self.authz_module.check_access_read_owned_entity(user, m.record):
+                response = _redact_llm_model_endpoint_response_for_non_owner(response)
+            responses.append(response)
+        return ListLLMModelEndpointsV1Response(model_endpoints=responses)
 
 
 class GetLLMModelEndpointByNameV1UseCase:
@@ -2025,13 +1986,15 @@ class GetLLMModelEndpointByNameV1UseCase:
         )
         if not model_endpoint:
             raise ObjectNotFoundException
-        if not self.authz_module.check_access_read_owned_entity(
-            user, model_endpoint.record
-        ) and not self.authz_module.check_endpoint_public_inference_for_user(
+        is_owner = self.authz_module.check_access_read_owned_entity(user, model_endpoint.record)
+        if not is_owner and not self.authz_module.check_endpoint_public_inference_for_user(
             user, model_endpoint.record
         ):
             raise ObjectNotAuthorizedException
-        return _model_endpoint_entity_to_get_llm_model_endpoint_response(model_endpoint)
+        response = _model_endpoint_entity_to_get_llm_model_endpoint_response(model_endpoint)
+        if not is_owner:
+            response = _redact_llm_model_endpoint_response_for_non_owner(response)
+        return response
 
 
 def merge_metadata(
@@ -2095,6 +2058,8 @@ class UpdateLLMModelEndpointV1UseCase:
         llm_metadata: Dict[str, Any] = (
             raw_llm_metadata if isinstance(raw_llm_metadata, dict) else {}
         )
+        if llm_metadata.get("inference_framework") == LLMInferenceFramework.SGLANG:
+            raise ObjectHasInvalidValueException("SGLang endpoints are deprecated.")
 
         # Model cache mode is sticky per bundle. Toggling MODEL_CACHE_ENABLED affects
         # new or explicitly recreated bundles, but resource-only updates must not
@@ -3740,7 +3705,7 @@ class ChatCompletionSyncV2UseCase:
             request.model = VLLM_MODEL_WEIGHTS_FOLDER
 
         inference_request = SyncEndpointPredictV1Request(
-            args=request.model_dump(exclude_none=True),
+            args=_dump_chat_completion_request(request),
             destination_path=OPENAI_CHAT_COMPLETION_PATH,
             num_retries=NUM_DOWNSTREAM_REQUEST_RETRIES,
             timeout_seconds=DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
@@ -3856,7 +3821,7 @@ class ChatCompletionStreamV2UseCase:
             request.model = VLLM_MODEL_WEIGHTS_FOLDER
 
         inference_request = SyncEndpointPredictV1Request(
-            args=request.model_dump(exclude_none=True),
+            args=_dump_chat_completion_request(request),
             destination_path=OPENAI_CHAT_COMPLETION_PATH,
             num_retries=NUM_DOWNSTREAM_REQUEST_RETRIES,
             timeout_seconds=DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
@@ -3999,7 +3964,7 @@ def get_model_param_count_b(model_name: str) -> int:
     elif "deepseek-coder-v2" in model_name:
         model_param_count_b = 237
     else:
-        numbers = re.findall(r"(\d+)b", model_name)
+        numbers = re.findall(r"(?<!\d)(\d+)b", model_name)
         if len(numbers) == 0:
             raise ObjectHasInvalidValueException(
                 f"Unable to infer number of parameters for {model_name}."

@@ -5,6 +5,7 @@ from model_engine_server.api.dependencies import (
     ExternalInterfaces,
     get_external_interfaces,
     get_external_interfaces_read_only,
+    reject_deprecated_route,
     verify_authentication,
 )
 from model_engine_server.common.dtos.batch_jobs import (
@@ -22,6 +23,9 @@ from model_engine_server.common.dtos.batch_jobs import (
 )
 from model_engine_server.core.auth.authentication_repository import User
 from model_engine_server.core.loggers import logger_name, make_logger
+from model_engine_server.domain.authorization.live_authorization_module import (
+    LiveAuthorizationModule,
+)
 from model_engine_server.domain.exceptions import (
     DockerImageNotFoundException,
     EndpointLabelsException,
@@ -45,7 +49,12 @@ batch_job_router_v1 = APIRouter(prefix="/v1")
 logger = make_logger(logger_name())
 
 
-@batch_job_router_v1.post("/batch-jobs", response_model=CreateBatchJobV1Response)
+@batch_job_router_v1.post(
+    "/batch-jobs",
+    response_model=CreateBatchJobV1Response,
+    deprecated=True,
+    dependencies=[Depends(reject_deprecated_route)],
+)
 async def create_batch_job(
     request: CreateBatchJobV1Request,
     auth: User = Depends(verify_authentication),
@@ -74,7 +83,12 @@ async def create_batch_job(
         ) from exc
 
 
-@batch_job_router_v1.get("/batch-jobs/{batch_job_id}", response_model=GetBatchJobV1Response)
+@batch_job_router_v1.get(
+    "/batch-jobs/{batch_job_id}",
+    response_model=GetBatchJobV1Response,
+    deprecated=True,
+    dependencies=[Depends(reject_deprecated_route)],
+)
 async def get_batch_job(
     batch_job_id: str,
     auth: User = Depends(verify_authentication),
@@ -94,7 +108,12 @@ async def get_batch_job(
         ) from exc
 
 
-@batch_job_router_v1.put("/batch-jobs/{batch_job_id}", response_model=UpdateBatchJobV1Response)
+@batch_job_router_v1.put(
+    "/batch-jobs/{batch_job_id}",
+    response_model=UpdateBatchJobV1Response,
+    deprecated=True,
+    dependencies=[Depends(reject_deprecated_route)],
+)
 async def update_batch_job(
     batch_job_id: str,
     request: UpdateBatchJobV1Request,
@@ -132,6 +151,11 @@ async def create_docker_image_batch_job(
         )
         return await use_case.execute(user=auth, request=request)
     except (ObjectNotFoundException, ObjectNotAuthorizedException) as exc:
+        if not LiveAuthorizationModule.check_access_create_docker_image_batch_job(auth):
+            raise HTTPException(
+                status_code=403,
+                detail="User is not authorized to create docker image batch jobs.",
+            ) from exc
         raise HTTPException(
             status_code=404, detail="The specified batch job bundle could not be found"
         ) from exc

@@ -6,9 +6,6 @@ import pytest
 from model_engine_server.common.dtos.llms import GetLLMModelEndpointV1Response
 from model_engine_server.common.dtos.tasks import SyncEndpointPredictV1Response, TaskStatus
 from model_engine_server.domain.entities import ModelEndpoint
-from tests.unit.domain.test_llm_use_cases import mocked__get_latest_batch_tag
-
-from ..conftest import mocked__get_recommended_hardware_config_map
 
 
 def test_create_llm_model_endpoint_success(
@@ -34,6 +31,7 @@ def test_create_llm_model_endpoint_success(
 
 
 def test_list_model_endpoints_success(
+    test_api_key: str,
     llm_model_endpoint_async: Tuple[ModelEndpoint, Any],
     model_endpoint_2: Tuple[ModelEndpoint, Any],
     get_test_client_wrapper,
@@ -51,7 +49,7 @@ def test_list_model_endpoints_success(
     )
     response_1 = client.get(
         "/v1/llm/model-endpoints?order_by=newest",
-        auth=("no_user", ""),
+        auth=(test_api_key, ""),
     )
     expected_model_endpoint_1 = json.loads(
         GetLLMModelEndpointV1Response.parse_obj(llm_model_endpoint_async[1]).json()
@@ -61,6 +59,7 @@ def test_list_model_endpoints_success(
 
 
 def test_get_llm_model_endpoint_success(
+    test_api_key: str,
     llm_model_endpoint_sync: Tuple[ModelEndpoint, Any],
     model_endpoint_2: Tuple[ModelEndpoint, Any],
     get_test_client_wrapper,
@@ -78,7 +77,7 @@ def test_get_llm_model_endpoint_success(
     )
     response_1 = client.get(
         f"/v1/llm/model-endpoints/{llm_model_endpoint_sync[0].record.name}",
-        auth=("no_user", ""),
+        auth=(test_api_key, ""),
     )
     expected_model_endpoint_1 = json.loads(
         GetLLMModelEndpointV1Response.parse_obj(llm_model_endpoint_sync[1]).json()
@@ -259,33 +258,3 @@ def test_completion_stream_misc_server_error_returns_500(
             json=completion_stream_request,
         ) as r:
             assert r.status_code == 500
-
-
-@mock.patch(
-    "model_engine_server.domain.use_cases.llm_model_endpoint_use_cases._get_recommended_hardware_config_map",
-    mocked__get_recommended_hardware_config_map(),
-)
-@mock.patch(
-    "model_engine_server.domain.use_cases.llm_model_endpoint_use_cases._get_latest_batch_tag",
-    mocked__get_latest_batch_tag(),
-)
-def test_create_batch_completions_success(
-    create_batch_completions_request: Dict[str, Any],
-    test_api_key: str,
-    get_test_client_wrapper,
-):
-    client = get_test_client_wrapper(
-        fake_docker_repository_image_always_exists=True,
-        fake_model_bundle_repository_contents={},
-        fake_model_endpoint_record_repository_contents={},
-        fake_model_endpoint_infra_gateway_contents={},
-        fake_batch_job_record_repository_contents={},
-        fake_batch_job_progress_gateway_contents={},
-        fake_docker_image_batch_job_bundle_repository_contents={},
-    )
-    response_1 = client.post(
-        "/v1/llm/batch-completions",
-        auth=(test_api_key, ""),
-        json=create_batch_completions_request,
-    )
-    assert response_1.status_code == 200

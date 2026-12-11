@@ -1,11 +1,16 @@
 import asyncio
+import functools
 
-from fastapi import APIRouter, Depends, HTTPException
+import anyio
+from datadog import statsd
+from fastapi import APIRouter, Depends, HTTPException, Response
 from model_engine_server.api.dependencies import (
     ExternalInterfaces,
     get_external_interfaces_read_only,
     verify_authentication,
 )
+from model_engine_server.api.rate_limits import user_rate_limit
+from model_engine_server.common.config import hmi_config
 from model_engine_server.common.dtos.tasks import (
     CreateAsyncTaskV1Response,
     EndpointPredictV1Request,
@@ -14,6 +19,7 @@ from model_engine_server.common.dtos.tasks import (
     SyncEndpointPredictV1Response,
     TaskStatus,
 )
+from model_engine_server.common.env_vars import DD_ENV
 from model_engine_server.core.auth.authentication_repository import User
 from model_engine_server.core.loggers import logger_name, make_logger
 from model_engine_server.domain.exceptions import (
@@ -40,17 +46,40 @@ inference_task_router_v1 = APIRouter(prefix="/v1")
 logger = make_logger(logger_name())
 
 
+def _reject_cloudpickle(request: EndpointPredictV1Request) -> None:
+    # Endpoint pods would unpickle this field, so a caller could run code inside the pod.
+    if request.cloudpickle is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="The cloudpickle field is no longer supported. Use args or url instead.",
+        )
+
+
+# Task-status polls do a blocking result-backend read (S3 on AWS). They must not share
+# the default anyio threadpool: poll volume scales with the number of outstanding tasks,
+# and when polls fill the shared pool every other sync route queues behind them.
+# Created lazily because anyio.CapacityLimiter requires a running event loop.
+@functools.cache
+def _get_task_limiter() -> anyio.CapacityLimiter:
+    return anyio.CapacityLimiter(40)
+
+
 @inference_task_router_v1.post("/async-tasks", response_model=CreateAsyncTaskV1Response)
 async def create_async_inference_task(
     model_endpoint_id: str,
     request: EndpointPredictV1Request,
     auth: User = Depends(verify_authentication),
     external_interfaces: ExternalInterfaces = Depends(get_external_interfaces_read_only),
+    _rate_limit: None = Depends(user_rate_limit("post_async_tasks")),
 ) -> CreateAsyncTaskV1Response:
     """
     Runs an async inference prediction.
     """
-    logger.info(f"POST /async-tasks {request} to endpoint {model_endpoint_id} for {auth}")
+    if hmi_config.sensitive_log_mode:
+        logger.info(f"POST /async-tasks to endpoint {model_endpoint_id} for {auth}")
+    else:
+        logger.info(f"POST /async-tasks {request} to endpoint {model_endpoint_id} for {auth}")
+    _reject_cloudpickle(request)
     try:
         use_case = CreateAsyncInferenceTaskV1UseCase(
             model_endpoint_service=external_interfaces.model_endpoint_service,
@@ -80,12 +109,27 @@ async def create_async_inference_task(
         ) from exc
 
 
+def _emit_result_size(task: GetAsyncTaskV1Response, body: bytes, user_id: str) -> None:
+    # Inline result bytes set the cost of the poll route, and neither traces nor
+    # access logs capture them; this is the per-tenant payload-size signal.
+    statsd.distribution(
+        "model_engine.async_task.result_bytes",
+        len(body),
+        tags=[
+            f"env:{DD_ENV}",
+            f"user_id:{user_id}",
+            f"status:{task.status.value}",
+        ],
+    )
+
+
 @inference_task_router_v1.get("/async-tasks/{task_id}", response_model=GetAsyncTaskV1Response)
-def get_async_inference_task(
+async def get_async_inference_task(
     task_id: str,
     auth: User = Depends(verify_authentication),
     external_interfaces: ExternalInterfaces = Depends(get_external_interfaces_read_only),
-) -> GetAsyncTaskV1Response:
+    _rate_limit: None = Depends(user_rate_limit("get_async_task")),
+) -> Response:
     """
     Gets the status of an async inference task.
     """
@@ -94,7 +138,20 @@ def get_async_inference_task(
         use_case = GetAsyncInferenceTaskV1UseCase(
             model_endpoint_service=external_interfaces.model_endpoint_service,
         )
-        return use_case.execute(user=auth, task_id=task_id)
+
+        def execute_and_serialize() -> Response:
+            task = use_case.execute(user=auth, task_id=task_id)
+            # SUCCESS results are unbounded tenant payloads (multi-MB); encoding
+            # them on the event loop stalls every request sharing this worker, so
+            # the response is serialized here, off the loop, alongside the fetch.
+            body = task.model_dump_json().encode("utf-8")
+            _emit_result_size(task, body, auth.user_id)
+            return Response(content=body, media_type="application/json")
+
+        return await anyio.to_thread.run_sync(
+            execute_and_serialize,
+            limiter=_get_task_limiter(),
+        )
     except (ObjectNotFoundException, ObjectNotAuthorizedException) as exc:
         raise HTTPException(
             status_code=404,
@@ -112,7 +169,11 @@ async def create_sync_inference_task(
     """
     Runs a sync inference prediction.
     """
-    logger.info(f"POST /sync-tasks with {request} to endpoint {model_endpoint_id} for {auth}")
+    if hmi_config.sensitive_log_mode:
+        logger.info(f"POST /sync-tasks to endpoint {model_endpoint_id} for {auth}")
+    else:
+        logger.info(f"POST /sync-tasks with {request} to endpoint {model_endpoint_id} for {auth}")
+    _reject_cloudpickle(request)
     try:
         use_case = CreateSyncInferenceTaskV1UseCase(
             model_endpoint_service=external_interfaces.model_endpoint_service,
@@ -161,7 +222,13 @@ async def create_streaming_inference_task(
     """
     Runs a streaming inference prediction.
     """
-    logger.info(f"POST /streaming-tasks with {request} to endpoint {model_endpoint_id} for {auth}")
+    if hmi_config.sensitive_log_mode:
+        logger.info(f"POST /streaming-tasks to endpoint {model_endpoint_id} for {auth}")
+    else:
+        logger.info(
+            f"POST /streaming-tasks with {request} to endpoint {model_endpoint_id} for {auth}"
+        )
+    _reject_cloudpickle(request)
     try:
         use_case = CreateStreamingInferenceTaskV1UseCase(
             model_endpoint_service=external_interfaces.model_endpoint_service,

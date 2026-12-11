@@ -3,10 +3,20 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from kubernetes_asyncio.client.models import (
+    V1Container,
+    V1Deployment,
+    V1DeploymentSpec,
+    V1EnvVar,
+    V1ObjectMeta,
+    V1PodSpec,
+    V1PodTemplateSpec,
+    V1ResourceRequirements,
+)
 from kubernetes_asyncio.client.rest import ApiException
 from model_engine_server.common.config import hmi_config
 from model_engine_server.common.dtos.resource_manager import CreateOrUpdateResourcesRequest
@@ -1061,6 +1071,45 @@ async def test_get_resources_raises_k8s_endpoint_resource_delegate(
         )
 
 
+@pytest.mark.parametrize(
+    "main_env,expected_bundle_url",
+    [
+        pytest.param(
+            [V1EnvVar(name="BUNDLE_URL", value="s3://bundle")], "s3://bundle", id="artifact"
+        ),
+        pytest.param([], "main_image", id="runnable-image"),
+    ],
+)
+def test_get_common_endpoint_params_reads_bundle_url_from_main_container(
+    main_env, expected_bundle_url
+):
+    resources = V1ResourceRequirements(requests={"cpu": "1", "memory": "1Gi"}, limits={})
+    deployment = V1Deployment(
+        metadata=V1ObjectMeta(labels={}),
+        spec=V1DeploymentSpec(
+            selector={},
+            template=V1PodTemplateSpec(
+                spec=V1PodSpec(
+                    containers=[
+                        V1Container(
+                            name="main", image="main_image", env=main_env, resources=resources
+                        ),
+                        V1Container(
+                            name="celery-forwarder",
+                            image="forwarder_image",
+                            env=[V1EnvVar(name="AWS_PROFILE", value="default")],
+                        ),
+                    ]
+                )
+            ),
+        ),
+    )
+
+    params = K8SEndpointResourceDelegate()._get_common_endpoint_params(deployment)
+
+    assert params["bundle_url"] == expected_bundle_url
+
+
 @pytest.mark.asyncio
 async def test_get_resources_async_success(
     k8s_endpoint_resource_delegate,
@@ -1085,6 +1134,7 @@ async def test_get_resources_async_success(
                 memory="8G",
                 storage="10G",
                 image="test_image",
+                bundle_url="test_bundle_url",
             ),
         ),
     )
@@ -1128,6 +1178,7 @@ async def test_get_resources_async_success(
         endpoint_id="", deployment_name="", endpoint_type=ModelEndpointType.ASYNC
     )
     assert infra_state
+    assert infra_state.bundle_url == "test_bundle_url"
 
 
 @pytest.mark.asyncio
@@ -1154,6 +1205,7 @@ async def test_get_resources_sync_success(
                 memory="8G",
                 storage="10G",
                 image="test_image",
+                bundle_url="test_bundle_url",
             )
         ),
     )
@@ -1191,6 +1243,7 @@ async def test_get_resources_sync_success(
         endpoint_id="", deployment_name="", endpoint_type=ModelEndpointType.SYNC
     )
     assert infra_state
+    assert infra_state.bundle_url == "test_bundle_url"
 
 
 @pytest.mark.asyncio
@@ -1510,3 +1563,26 @@ def test_add_pod_metadata_env_to_container():
 
     node_name_env = next(e for e in container["env"] if e["name"] == "NODE_NAME")
     assert node_name_env["valueFrom"]["fieldRef"]["fieldPath"] == "spec.nodeName"
+
+
+def test_load_k8s_yaml_command_with_mixed_quotes_renders_valid_yaml(tmp_path):
+    # Regression: a command mixing single-quoted (model-cache `find '*.safetensors'`)
+    # and double-quoted (vLLM `--host "::"`) tokens must round-trip through
+    # load_k8s_yaml instead of raising ScannerError from str()-coerced YAML.
+    command = [
+        "/bin/bash",
+        "-c",
+        "find /mnt/model-cache/model_files -maxdepth 1 -type f "
+        r"\( -name '*.safetensors' -o -name '*.bin' \) | head; "
+        'python -m vllm_server --model /mnt/model-cache/model_files --host "::"',
+    ]
+    config_map_path = tmp_path / "config_map.yaml"
+    config_map_path.write_text(json.dumps({"data": {"command-only.yaml": "command: ${COMMAND}\n"}}))
+
+    with (
+        patch(f"{MODULE_PATH}.LAUNCH_SERVICE_TEMPLATE_FOLDER", None),
+        patch(f"{MODULE_PATH}.LAUNCH_SERVICE_TEMPLATE_CONFIG_MAP_PATH", str(config_map_path)),
+    ):
+        rendered = load_k8s_yaml("command-only.yaml", cast(ResourceArguments, {"COMMAND": command}))
+
+    assert rendered["command"] == command

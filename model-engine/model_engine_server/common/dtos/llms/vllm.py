@@ -68,6 +68,11 @@ class VLLMModelConfig(BaseModel):
         description="Tool call parser",
     )
 
+    reasoning_parser: Optional[str] = Field(
+        None,
+        description="Reasoning parser (e.g. 'qwen3', 'deepseek_r1'); splits model reasoning into reasoning_content in chat completions",
+    )
+
     enable_auto_tool_choice: Optional[bool] = Field(
         None,
         description="Enable auto tool choice",
@@ -181,6 +186,11 @@ class VLLMModelConfig(BaseModel):
     mm_processor_kwargs: Optional[Dict[str, Any]] = Field(
         None,
         description="Arguments to be forwarded to the model's processor for multi-modal data, e.g., image processor.",
+    )
+
+    speculative_config: Optional[Dict[str, Any]] = Field(
+        None,
+        description='Speculative decoding configuration, e.g. {"method": "mtp", "num_speculative_tokens": 3}.',
     )
 
     # cache configs

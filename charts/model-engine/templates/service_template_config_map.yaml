@@ -17,6 +17,13 @@
 {{- $security_context := .Values.serviceTemplate.securityContext }}
 {{- $mount_infra_config := .Values.serviceTemplate.mountInfraConfig }}
 {{- $service_template_service_account_name := .Values.serviceTemplate.serviceAccountName }}
+{{- if not $service_template_service_account_name }}
+{{- fail "serviceTemplate.serviceAccountName must be set: endpoint and batch job pods must not run as the control-plane service account" }}
+{{- end }}
+{{- /* Scoped RBAC binds only the release-namespace account, so the same name is safe in a separate endpoint namespace. */}}
+{{- if and (eq $service_template_service_account_name $launch_name) (has .Values.config.values.launch.endpoint_namespace (index (include "modelEngine.serviceAccountNamespaces" . | fromYaml) "namespaces")) (or (not (include "modelEngine.scopedRbac" .)) (eq .Values.config.values.launch.endpoint_namespace .Release.Namespace)) }}
+{{- fail "serviceTemplate.serviceAccountName must not be the control-plane service account, which holds the control plane's permissions in the endpoint namespace" }}
+{{- end }}
 {{- $service_template_aws_config_map_name := .Values.serviceTemplate.awsConfigMapName }}
 {{- $celery_broker_type := .Values.celeryBrokerType }}
 {{- $node_selector := .Values.nodeSelector }}
@@ -28,6 +35,12 @@
 {{- $model_cache_storage := get $model_cache "storage" | default "100Gi" }}
 {{- $model_cache_storage_class_name := get $model_cache "storageClassName" | default "" }}
 {{- $model_cache_access_mode := get $model_cache "accessMode" | default "ReadWriteMany" }}
+{{- /* Pods that list pull secrets stop getting their ServiceAccount's, so add them only
+       when the operator configured some. */}}
+{{- $image_pull_secrets := "" }}
+{{- if .Values.imagePullSecrets }}
+{{- $image_pull_secrets = include "modelEngine.imagePullSecrets" . }}
+{{- end }}
 
 {{- if .Values.message }}
 {{- .Values.message }}
@@ -85,6 +98,9 @@ data:
             sidecar.istio.io/holdApplicationUntilProxyStarts: "true"
             {{- end }}
         spec:
+          {{- with $image_pull_secrets }}
+          {{- . | nindent 10 }}
+          {{- end }}
           affinity:
             {{- include "modelEngine.serviceTemplateAffinity" . | nindent 12 }}
           {{- if eq $mode "async" }}
@@ -92,11 +108,7 @@ data:
           {{- else }}
           terminationGracePeriodSeconds: 600
           {{- end }}
-          {{- if $service_template_service_account_name }}
           serviceAccount: {{ $service_template_service_account_name }}
-          {{- else }}
-          serviceAccount: {{ $launch_name }}
-          {{- end }}
           {{- with $node_selector }}
           nodeSelector:
             {{- toYaml . | nindent 12 }}
@@ -513,7 +525,7 @@ data:
           listName: "launch-endpoint-autoscaling:${ENDPOINT_ID}"
           listLength: "100" # something absurdly high so we don't scale past 1 pod
           activationListLength: "0"
-          enableTLS: "{{ .Values.redis.enableTLS }}"
+          enableTLS: "{{ .Values.redis.enableTLS | default false }}"
           unsafeSsl: "{{ .Values.redis.unsafeSsl }}"
           databaseIndex: "${REDIS_DB_INDEX}"
         {{- if .Values.redis.enableAuth }}
@@ -554,6 +566,9 @@ data:
               ad.datadoghq.com/main.logs: '[{"service": "${ENDPOINT_NAME}", "source": "python"}]'
               kubernetes.io/change-cause: "${CHANGE_CAUSE_MESSAGE}"
           spec:
+            {{- with $image_pull_secrets }}
+            {{- . | nindent 12 }}
+            {{- end }}
             affinity:
               {{- include "modelEngine.serviceTemplateAffinity" . | nindent 14 }}
             {{- if eq $mode "async" }}  # TODO
@@ -561,11 +576,7 @@ data:
             {{- else }}
             terminationGracePeriodSeconds: 600
             {{- end }}
-            {{- if $service_template_service_account_name }}
             serviceAccount: {{ $service_template_service_account_name }}
-            {{- else }}
-            serviceAccount: {{ $launch_name }}
-            {{- end }}
             {{- with $node_selector }}
             nodeSelector:
               {{- toYaml . | nindent 14 }}
@@ -833,6 +844,9 @@ data:
               ad.datadoghq.com/main.logs: '[{"service": "${ENDPOINT_NAME}", "source": "python"}]'
               kubernetes.io/change-cause: "${CHANGE_CAUSE_MESSAGE}"
           spec:
+            {{- with $image_pull_secrets }}
+            {{- . | nindent 12 }}
+            {{- end }}
             affinity:
               {{- include "modelEngine.serviceTemplateAffinity" . | nindent 14 }}
             {{- if eq $mode "async" }}  # TODO
@@ -840,11 +854,7 @@ data:
             {{- else }}
             terminationGracePeriodSeconds: 600
             {{- end }}
-            {{- if $service_template_service_account_name }}
             serviceAccount: {{ $service_template_service_account_name }}
-            {{- else }}
-            serviceAccount: {{ $launch_name }}
-            {{- end }}
             {{- with $node_selector }}
             nodeSelector:
               {{- toYaml . | nindent 14 }}
@@ -1086,6 +1096,9 @@ data:
             ad.datadoghq.com/main.logs: '[{"source": "python", "service": "${RESOURCE_NAME}", "tags": ["env:${DD_ENV}", "launch_job_id:${JOB_ID}"]}]'
             cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
         spec:
+          {{- with $image_pull_secrets }}
+          {{- . | nindent 10 }}
+          {{- end }}
           restartPolicy: Never
           {{- with $node_selector }}
           nodeSelector:
@@ -1195,6 +1208,9 @@ data:
             ad.datadoghq.com/main.logs: '[{"source": "python", "service": "${RESOURCE_NAME}", "tags": ["env:${DD_ENV}", "launch_job_id:${JOB_ID}"]}]'
             cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
         spec:
+          {{- with $image_pull_secrets }}
+          {{- . | nindent 10 }}
+          {{- end }}
           restartPolicy: Never
           {{- with $node_selector }}
           nodeSelector:
@@ -1215,11 +1231,7 @@ data:
               effect: "NoSchedule"
             {{- end }}
           {{- end }}
-          {{- if $service_template_service_account_name }}
           serviceAccountName: {{ $service_template_service_account_name }}
-          {{- else }}
-          serviceAccountName: {{ $launch_name }}
-          {{- end }}
           volumes:
             {{- if $require_aws_config }}
             - name: config-volume
@@ -1248,9 +1260,12 @@ data:
                 - name: AWS_CONFIG_FILE
                   value: "/opt/.aws/config"
                 {{- $env_vars := $service_env | fromYaml }}
+                {{- /* The user container runs a caller-chosen image: never hand it the
+                       control plane's database, broker or Redis credentials. */}}
+                {{- $control_plane_env := list "DD_SERVICE" "ML_INFRA_DATABASE_URL" "DB_SECRET_NAME" "CELERY_BROKER_URL" "CELERY_RESULT_BACKEND" "REDIS_HOST" "REDIS_PORT" "REDIS_AUTH_TOKEN" "SERVICE_BUILDER_QUEUE" }}
                 {{- range $env_var := index $env_vars "env" }}
                 {{- $env_var_name := index $env_var "name" }}
-                {{- if ne $env_var_name "DD_SERVICE" }}
+                {{- if not (has $env_var_name $control_plane_env) }}
                 {{- tuple $env_var | toYaml | nindent 16 }}
                 {{- end }}
                 {{- end }}
@@ -1355,6 +1370,9 @@ data:
             version: v1
             sidecar.istio.io/inject: "false"
         spec:
+          {{- with $image_pull_secrets }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- if $device_node_selector }}
           {{- with $device_node_selector }}
           nodeSelector:
@@ -1406,6 +1424,9 @@ data:
                 launch_trigger_id: ${TRIGGER_ID}
                 tags.datadoghq.com/service: ${TRIGGER_ID}
             spec:
+              {{- with $image_pull_secrets }}
+              {{- . | nindent 14 }}
+              {{- end }}
               containers:
               - name: ${NAME}
                 image: {{ $.Values.utilityImages.curl.repository }}:{{ $.Values.utilityImages.curl.tag }}

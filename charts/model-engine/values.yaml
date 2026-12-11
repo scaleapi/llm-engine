@@ -33,12 +33,141 @@ celery_broker_type_redis: null
 #     drop:
 #       - ALL
 
+# gateway [optional] tuning for the gateway deployment.
+gateway:
+  # readinessProbeTimeoutSeconds sets the /readyz probe timeout. The k8s default of 1s
+  # ejects saturated-but-healthy pods and concentrates load on the survivors.
+  readinessProbeTimeoutSeconds: 5
+  # sidecarCPURequest sets the istio-proxy CPU request (no limit). Without it the
+  # sidecar is starved on nodes at full CPU request capacity and pods never go Ready.
+  sidecarCPURequest: 250m
+  # keepAliveSeconds is how long Gunicorn keeps an idle connection open (`--keep-alive`;
+  # unset leaves the entrypoint's 2s). Behind an Istio sidecar, set it above the
+  # sidecar's idle timeout for its pooled connections to the app (Envoy's default is
+  # 1h). Otherwise Gunicorn can close a connection just as the sidecar reuses it, and
+  # that request fails with `503 UC`. Needs an image whose entrypoint has `--keep-alive`.
+  keepAliveSeconds: null
+  # retries is the Envoy retry policy on the gateway VirtualService. perTryTimeout
+  # stays unset by default: the route carries streaming and long-lived requests,
+  # which a per-try timeout would abort mid-flight.
+  retries:
+    attempts: 3
+    retryOn: connect-failure,unavailable,502,504
+    perTryTimeout: null
+  # shutdown sets how a deleted gateway pod (rollout, scale-in, node drain) stops
+  # taking traffic before it stops serving. The app and its istio-proxy sidecar both
+  # get SIGTERM at deletion, while the endpoint removal is still reaching the ingress
+  # gateway and the callers' sidecars. Without a hold, Gunicorn closes its port at
+  # once and the sidecar exits ~5s later, and requests still routed to the pod get 503s.
+  shutdown:
+    # preStopSleepSeconds is how long the app keeps serving after deletion before
+    # Gunicorn gets SIGTERM. Set it to the time istiod takes to push an endpoint
+    # removal to every proxy on the cluster. With Istio, keep it under the sidecar's
+    # drainDuration (default 45s), after which the sidecar refuses new connections.
+    # 0 removes the hook.
+    preStopSleepSeconds: 15
+    # terminationGracePeriodSeconds is when the kubelet SIGKILLs the pod. It must be at
+    # least preStopSleepSeconds + 60 (Gunicorn's graceful timeout); add headroom. It
+    # is also the ceiling on the sidecar's drain.
+    terminationGracePeriodSeconds: 90
+
+# rateLimits [optional] per-pod Envoy local_ratelimit token buckets on the gateway
+# sidecars (inbound). Overflow returns 429 at the proxy without reaching a gateway
+# worker. Buckets are per pod: the fleet ceiling is limit x Ready pods.
+rateLimits:
+  enabled: false
+  # Route matching is on Envoy :path, which includes the query string, so prefixes
+  # (not exact paths) are required. The trailing slash on the poll route keeps
+  # POST /v1/async-tasks out of the GET bucket.
+  routes:
+    # Task-status polls. A runaway-storm ceiling AND the aggregate byte bound: polls
+    # return task results inline (up to multi-MB), and the 2026-08 incident's binding
+    # resource was node NIC egress (~500MB/s per pod). 50 rps/pod caps worst-case
+    # egress at ~265MB/s/pod while still admitting ~15x baseline traffic (1,500 rps
+    # at a 30-pod fleet, ~= the incident's peak). Revisit upward once inline results
+    # are replaced by presigned URLs (MLI-8311).
+    - name: get_async_task
+      method: GET
+      pathPrefix: /v1/async-tasks/
+      requestsPerSecondPerPod: 50
+      burst: 100
+    # Task submissions. Proportionally tighter: producing above endpoint drain is pure
+    # harm, and each submit costs a Postgres reader lookup + SQS send.
+    - name: post_async_tasks
+      method: POST
+      pathPrefix: /v1/async-tasks
+      requestsPerSecondPerPod: 20
+      burst: 40
+
+# callerRateLimits [optional] per-caller limits at the ingress gateway, ahead of the
+# shared per-pod buckets above, so one caller over its limit is refused at the edge
+# instead of draining the buckets every caller shares. The caller is a hash of the
+# Authorization header. See templates/istio-caller-ratelimit.yaml.
+callerRateLimits:
+  enabled: false
+  # Count and report would-be refusals without refusing. Turn off to enforce.
+  shadowMode: true
+  domain: model-engine
+  # Envoy rate-limit stage (0-10) of this release's filter and route limits. Releases
+  # that enable this on the same gateway must use different stages.
+  stage: 0
+  # How long the gateway waits for the rate-limit service before letting the request
+  # through (the filter fails open).
+  timeout: 0.05s
+  gateway:
+    namespace: istio-ingress
+    selectorLabels:
+      istio: ingressgateway-internal
+    # Port of the gateway server model-engine's VirtualService is bound to; Istio
+    # names the gateway's virtual hosts "<host>:<port>".
+    port: 443
+  service:
+    image: envoyproxy/ratelimit:f4e76690
+    replicas: 2
+    grpcPort: 8081
+    # Annotate the pods for the Datadog agent to scrape the Prometheus metrics.
+    datadogMetrics: true
+    resources:
+      requests:
+        cpu: 250m
+        memory: 128Mi
+  redis:
+    image: redis:7.4.1-alpine
+    maxmemory: 256mb
+    resources:
+      requests:
+        cpu: 100m
+        memory: 300Mi
+  # Starting values match the app's per-user limits (user_rate_limits), so enforcing
+  # here changes who is refused only for the caller that floods.
+  #
+  # callerOverrides [optional] on a route gives listed callers their own limit, e.g. a
+  # service account that sends many users' traffic. `caller` is the caller key: FNV-1a
+  # of "u:<username>" with seeds 0x811c9dc5 and 0x050c5d1f, each as 8 hex digits,
+  # concatenated (see the Lua filter in templates/istio-caller-ratelimit.yaml).
+  #   callerOverrides:
+  #     - caller: "0123456789abcdef"
+  #       requestsPerSecond: 100
+  routes:
+    - name: post_async_tasks
+      method: POST
+      pathPrefix: /v1/async-tasks
+      requestsPerSecondPerCaller: 25
+    - name: get_async_task
+      method: GET
+      pathPrefix: /v1/async-tasks/
+      requestsPerSecondPerCaller: 400
 redis:
   auth:
   authSecretName: ""
   authSecretKey: ""
-  enableTLS: false
+  # Scheme for the Celery broker. Unset lets the app infer it from the presence
+  # of a credential, which is what ElastiCache in-transit encryption needs. The
+  # cache endpoint is separate and names its own scheme in cache_redis_url.
+  enableTLS:
   enableAuth: false
+  # AWS Secrets Manager secret for the chart's KEDA TriggerAuthentication. Leave
+  # empty to manage keda-trigger-auth-redis-secret outside the chart.
   kedaSecretName: ""
   unsafeSsl: false
 db:
@@ -88,6 +217,32 @@ modelCache:
 # Service account token control
 automountServiceAccountToken: true
 
+# rbac [optional] controls what the model-engine ServiceAccount may do in the cluster.
+rbac:
+  # clusterAdmin binds the cluster-admin ClusterRole. Set it to false for Roles limited to the
+  # calls model-engine makes: endpoint management in the endpoint namespace, ConfigMap reads and
+  # the codeartifact-pip-conf Secret in the release namespace, and, if "default" is in
+  # serviceAccount.namespaces, the ECR image builds and celery autoscaler scan that run there.
+  # Prewarming adds a ClusterRole to list nodes, plus ConfigMap create and deployments/scale in
+  # the release namespace; restartKedaOperator adds a Role in kube-system. Other listed
+  # namespaces get no access. With the celery autoscaler enabled, images older than its
+  # single-namespace scan (Feb 2026) need cluster-admin.
+  # Only the release namespace's account is bound, so endpoint pods get no Kubernetes access even
+  # when they run as the chart's account. Images that still run batch-job orchestration (disabled
+  # in Oct 2026) need cluster-admin for it.
+  clusterAdmin: true
+  # endpointNamespace is where the Roles for endpoint management go when clusterAdmin is false.
+  # Defaults to config.values.launch.endpoint_namespace; set it when the service config comes
+  # from config.file instead.
+  endpointNamespace: ""
+
+# imagePullSecrets [optional] lists registry secrets for pulling images from a private registry,
+# e.g. [{name: my-registry-cred}]. They go on the control-plane pods, the model-engine
+# ServiceAccounts, and the endpoint, batch-job and image-cache pods. A pod that lists pull secrets
+# no longer gets its ServiceAccount's, so include every secret those pods need. Each secret must
+# exist in every namespace that uses it.
+imagePullSecrets: []
+
 # Configurable utility images (for airgapped environments)
 utilityImages:
   busybox:
@@ -108,3 +263,14 @@ gcp:
   project_id: ""
   pubsub_topic_prefix: "launch-endpoint-id-"
   pubsub_subscription_prefix: "launch-endpoint-id-"
+
+# attributegen Wasm module behind the request_operation Istio metric tag (templates/istio-metrics.yaml)
+istioAttributegen:
+  url: https://storage.googleapis.com/istio-build/proxy/attributegen-359dcd3a19f109c50e97517fe6b1e2676e870c4d.wasm
+  # sha256 of the module at url; set empty when overriding url without a checksum
+  sha256: 3c807c3f48af481e4dda7d9fe54364d921bb7e88122765f67f6c9b9cb28a52a6
+  # Use filter_state['wasm.istio_requestOperation'] once the sidecars run Istio >= 1.24
+  tagExpression: istio_requestOperation
+  # Set FAIL_OPEN on Istio >= 1.20, where a failed module fetch otherwise denies all traffic to the pod.
+  # Empty omits the field, which older WasmPlugin CRDs reject.
+  failStrategy: ""

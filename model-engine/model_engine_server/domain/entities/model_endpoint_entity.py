@@ -71,13 +71,13 @@ class ModelEndpointDeploymentState(BaseModel):
 class CallbackBasicAuth(BaseModel):
     kind: Literal["basic"]
     username: str
-    password: str
+    password: str = Field(repr=False)
 
 
 class CallbackmTLSAuth(BaseModel):
     kind: Literal["mtls"]
     cert: str
-    key: str
+    key: str = Field(repr=False)
 
 
 class CallbackAuth(RootModel):
@@ -157,6 +157,8 @@ class ModelEndpointInfraState(BaseModel):
     high_priority: Optional[bool] = None
     num_queued_items: Optional[int] = None
     image: str
+    # BUNDLE_URL of the running Deployment's main container, set by get_resources.
+    bundle_url: Optional[str] = None
 
 
 class ModelEndpoint(BaseModel):
