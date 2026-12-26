@@ -2976,6 +2976,7 @@ class CompletionStreamV1UseCase:
         )
 
         args: Any = None
+        destination_path = None
         num_prompt_tokens = None
         if model_content.inference_framework == LLMInferenceFramework.DEEPSPEED:
             args = {
@@ -3045,6 +3046,14 @@ class CompletionStreamV1UseCase:
             if request.skip_special_tokens is not None:
                 args["skip_special_tokens"] = request.skip_special_tokens
             args["stream"] = True
+            flavor = model_endpoint.record.current_model_bundle.flavor
+            if isinstance(flavor, RunnableImageLike) and OPENAI_COMPLETION_PATH in (
+                flavor.routes + flavor.extra_routes
+            ):
+                destination_path = OPENAI_COMPLETION_PATH
+                args["model"] = VLLM_MODEL_WEIGHTS_FOLDER
+                # V1 returns counts with the last choice, before the separate usage summary.
+                args["stream_options"] = {"include_usage": True, "continuous_usage_stats": True}
         elif model_content.inference_framework == LLMInferenceFramework.LIGHTLLM:
             args = {
                 "inputs": request.prompt,
@@ -3094,6 +3103,7 @@ class CompletionStreamV1UseCase:
 
         inference_request = SyncEndpointPredictV1Request(
             args=args,
+            destination_path=destination_path,
             num_retries=NUM_DOWNSTREAM_REQUEST_RETRIES,
             timeout_seconds=DOWNSTREAM_REQUEST_TIMEOUT_SECONDS,
         )
@@ -3218,14 +3228,19 @@ class CompletionStreamV1UseCase:
                 # VLLM
                 elif model_content.inference_framework == LLMInferenceFramework.VLLM:
                     token = None
-                    vllm_output: dict = result["result"]
+                    vllm_output = result["result"]
+                    if vllm_output == "[DONE]" or (
+                        vllm_output.get("choices") == [] and vllm_output.get("usage") is not None
+                    ):
+                        # The last choice already included the counts and finished the stream.
+                        continue
                     # Handle OpenAI-compatible streaming format (vLLM 0.5+) vs legacy format
                     if "choices" in vllm_output and vllm_output["choices"]:
                         # OpenAI streaming format: {"choices": [{"text": "...", "finish_reason": ...}], ...}
                         choice = vllm_output["choices"][0]
                         text = choice.get("text", "")
                         finished = choice.get("finish_reason") is not None
-                        usage = vllm_output.get("usage", {})
+                        usage = vllm_output.get("usage") or {}
                         num_prompt_tokens = usage.get("prompt_tokens", 0)
                         num_completion_tokens = usage.get("completion_tokens", 0)
                         if request.return_token_log_probs and choice.get("logprobs"):
