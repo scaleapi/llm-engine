@@ -2696,6 +2696,68 @@ async def test_completion_stream_vllm_use_case_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route_field", ["routes", "extra_routes"])
+async def test_completion_stream_vllm_usage(
+    route_field,
+    model_bundle_4,
+    test_api_key: str,
+    fake_model_endpoint_service,
+    fake_llm_model_endpoint_service,
+    fake_tokenizer_repository,
+    llm_model_endpoint_stream: Tuple[ModelEndpoint, Any],
+    completion_stream_request: CompletionStreamV1Request,
+):
+    endpoint = llm_model_endpoint_stream[0]
+    endpoint.record.current_model_bundle = model_bundle_4
+    setattr(model_bundle_4.flavor, route_field, ["/v1/completions"])
+    fake_llm_model_endpoint_service.add_model_endpoint(endpoint)
+    gateway = fake_model_endpoint_service.streaming_model_endpoint_inference_gateway
+    usage = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
+    chunks = [
+        {
+            "choices": [{"text": "One", "finish_reason": None}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 1, "total_tokens": 8},
+        },
+        {"choices": [{"text": " two", "finish_reason": "stop"}], "usage": usage},
+        # vLLM sends a usage summary after the last choice.
+        {"choices": [], "usage": usage},
+        "[DONE]",
+    ]
+    gateway.responses = [
+        SyncEndpointPredictV1Response(
+            status=TaskStatus.SUCCESS, result={"result": chunk}, traceback=None
+        )
+        for chunk in chunks
+    ]
+    use_case = CompletionStreamV1UseCase(
+        model_endpoint_service=fake_model_endpoint_service,
+        llm_model_endpoint_service=fake_llm_model_endpoint_service,
+        tokenizer_repository=fake_tokenizer_repository,
+    )
+    with mock.patch.object(
+        gateway, "streaming_predict", wraps=gateway.streaming_predict
+    ) as predict:
+        stream = await use_case.execute(
+            user=User(user_id=test_api_key, team_id=test_api_key, is_privileged_user=True),
+            model_endpoint_name=endpoint.record.name,
+            request=completion_stream_request,
+        )
+        outputs = [message.output async for message in stream]
+
+    predict_request = predict.call_args.kwargs["predict_request"]
+    assert predict_request.destination_path == "/v1/completions"
+    assert predict_request.args.root["model"] == llm_use_cases.VLLM_MODEL_WEIGHTS_FOLDER
+    assert predict_request.args.root["stream_options"] == {
+        "include_usage": True,
+        "continuous_usage_stats": True,
+    }
+    assert [out.text for out in outputs] == ["One", " two"]
+    assert [out.finished for out in outputs] == [False, True]
+    assert [out.num_prompt_tokens for out in outputs] == [None, 7]
+    assert [out.num_completion_tokens for out in outputs] == [1, 2]
+
+
+@pytest.mark.asyncio
 @mock.patch(
     "model_engine_server.domain.use_cases.llm_model_endpoint_use_cases.count_tokens",
     return_value=7,
